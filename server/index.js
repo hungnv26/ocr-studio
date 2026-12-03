@@ -28,6 +28,9 @@ import {
   subscribe,
   allJobs,
   askFinding,
+  checkResolved,
+  importOcrSession,
+  clearResolution,
   commitReviewChanges,
   compareReviews,
   exportReview,
@@ -37,6 +40,7 @@ import {
   startVerification,
 } from './review.js';
 import { TEMPLATES, listGuards, loadGuard, removeLearned, saveGuard, suggestGuard } from './guard.js';
+import { listOcrSessions } from './ocrsessions.js';
 import { detectTools, installOcr, loadSettings, rememberRepo, saveSettings } from './tools.js';
 import { HOME } from './util.js';
 
@@ -149,7 +153,7 @@ function discoverRepos() {
 }
 
 function toMarkdown(job) {
-  const lines = [`# Code review: ${job.repoName} — ${job.title}`, '', `Reviewer: ${job.engine.type === 'claude' ? `Claude Code (${job.engine.model})` : 'OCR built-in agent'} · ${job.createdAt}`, ''];
+  const lines = [`# Code review: ${job.repoName} — ${job.title}`, '', `Reviewer: ${job.engine.type === 'claude' ? `Claude Code (${job.engine.model})` : job.engine.type === 'opencode' ? `opencode (${job.engine.model || 'default model'})` : 'OCR built-in agent'} · ${job.createdAt}`, ''];
   const order = ['critical', 'high', 'medium', 'low'];
   const open = job.findings.filter((f) => f.mark !== 'ignored').sort((a, b) => order.indexOf(a.severity) - order.indexOf(b.severity));
   lines.push(`**${open.length} finding(s)** across ${job.files.length} file(s).`, '');
@@ -176,7 +180,7 @@ const routes = [
     /^\/api\/settings$/,
     async (req) => {
       const body = await readBody(req);
-      const allowed = ['claudePath', 'ocrPath', 'model', 'effort', 'concurrency', 'filesPerBatch', 'editor'];
+      const allowed = ['claudePath', 'ocrPath', 'opencodePath', 'opencodeModel', 'opencodeVariant', 'agent', 'model', 'effort', 'concurrency', 'filesPerBatch', 'editor'];
       const patch = Object.fromEntries(Object.entries(body).filter(([k]) => allowed.includes(k)));
       const settings = saveSettings(patch);
       return { settings, tools: await detectTools(true) };
@@ -245,6 +249,26 @@ const routes = [
   ['GET', /^\/api\/reviews$/, async () => ({ reviews: listJobs() })],
   [
     'GET',
+    /^\/api\/ocr-sessions$/,
+    async (req, m, url) => {
+      const repo = url.searchParams.get('repo');
+      const sessions = await listOcrSessions(repo ? (await requireRepo(repo)).repo : null);
+      const imported = {};
+      for (const j of listJobs()) if (j.source?.type === 'ocr-session') imported[j.source.sessionId] = j.id;
+      return { sessions, imported };
+    },
+  ],
+  [
+    'POST',
+    /^\/api\/ocr-sessions\/import$/,
+    async (req) => {
+      const { repo, sessionId } = await readBody(req);
+      const info = await requireRepo(repo);
+      return importOcrSession(info.repo, String(sessionId || ''));
+    },
+  ],
+  [
+    'GET',
     /^\/api\/reviews\/([\w-]+)$/,
     async (req, m) => {
       const job = getJob(m[1]);
@@ -275,8 +299,8 @@ const routes = [
     'POST',
     /^\/api\/reviews\/([\w-]+)\/fix$/,
     async (req, m) => {
-      const { ids, mode, instructions } = await readBody(req);
-      return { queued: await requestFix(m[1], ids || [], mode, instructions) };
+      const { ids, mode, instructions, agent } = await readBody(req);
+      return { queued: await requestFix(m[1], ids || [], mode, instructions, agent) };
     },
   ],
   [
@@ -289,7 +313,16 @@ const routes = [
   ],
   ['POST', /^\/api\/reviews\/([\w-]+)\/findings\/(\w+)\/apply$/, async (req, m) => applyProposal(m[1], m[2])],
   ['POST', /^\/api\/reviews\/([\w-]+)\/findings\/(\w+)\/discard$/, async (req, m) => discardProposal(m[1], m[2])],
-  ['POST', /^\/api\/reviews\/([\w-]+)\/audit-fixes$/, async (req, m) => auditApplied(m[1])],
+  ['POST', /^\/api\/reviews\/([\w-]+)\/audit-fixes$/, async (req, m) => auditApplied(m[1], (await readBody(req)).agent)],
+  ['POST', /^\/api\/reviews\/([\w-]+)\/findings\/(\w+)\/resolution\/clear$/, async (req, m) => clearResolution(m[1], m[2])],
+  [
+    'POST',
+    /^\/api\/reviews\/([\w-]+)\/check-resolved$/,
+    async (req, m) => {
+      const { ids, agent } = await readBody(req);
+      return checkResolved(m[1], Array.isArray(ids) ? ids : [], agent);
+    },
+  ],
   ['POST', /^\/api\/reviews\/([\w-]+)\/rounds\/(\w+)\/undo$/, async (req, m) => undoRound(m[1], m[2])],
   ['POST', /^\/api\/reviews\/([\w-]+)\/rounds\/(\w+)\/check$/, async (req, m) => recheckRound(m[1], m[2])],
   [
@@ -432,7 +465,10 @@ function extraRoutes() {
     [
       'POST',
       /^\/api\/reviews\/([\w-]+)\/findings\/(\w+)\/ask$/,
-      async (req, m) => askFinding(m[1], m[2], (await readBody(req)).question),
+      async (req, m) => {
+        const { question, agent } = await readBody(req);
+        return askFinding(m[1], m[2], question, agent);
+      },
     ],
     [
       'POST',
@@ -569,6 +605,7 @@ server.listen(PORT, HOST, () => {
   detectTools().then((t) => {
     console.log(`  git     ${t.git ? t.git.version : 'NOT FOUND'}`);
     console.log(`  ocr     ${t.ocr ? t.ocr.version.split(' ')[1] : 'NOT FOUND (install from Settings)'}`);
-    console.log(`  claude  ${t.claude ? `${t.claude.version}  (${t.claude.path})` : 'NOT FOUND'}\n`);
+    console.log(`  claude  ${t.claude ? `${t.claude.version}  (${t.claude.path})` : 'NOT FOUND'}`);
+    console.log(`  opencode ${t.opencode ? `${t.opencode.version}  (${t.opencode.path})` : 'not found (optional)'}\n`);
   });
 });
